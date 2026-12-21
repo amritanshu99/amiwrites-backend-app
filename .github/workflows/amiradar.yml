@@ -1,0 +1,56 @@
+name: Publish AmiRadar
+on:
+  schedule:
+    - cron: '30 1 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['radar/**', '.github/workflows/amiradar.yml']
+
+concurrency:
+  group: radar-feed
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  edition:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: radar
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --only-binary=:all: -r radar/requirements.txt
+      - run: python -m unittest discover -s radar
+      - run: python radar/build.py feed.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edition
+          path: feed.json
+          retention-days: 1
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    needs: edition
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: edition
+      - name: Update only the static edition branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/contents/feed.json"
+          sha=$(gh api "$endpoint?ref=radar-data" --jq .sha)
+          gh api "$endpoint" -X PUT -f branch=radar-data -f sha="$sha" \
+            -f message="Refresh public AmiRadar edition" \
+            -f content="$(base64 -w0 feed.json)" --silent
