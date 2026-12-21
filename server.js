@@ -63,6 +63,7 @@ app.use("/api", require("./routes/newsRoutes"));
 app.use("/api", require("./routes/contactRoutes"));
 app.use("/api/gemini", require("./routes/geminiRoutes"));
 app.use("/api/tasks", require("./routes/taskRoutes"));
+app.use("/api/radar", require("./routes/radarRoutes"));
 app.use("/api", require("./routes/pushRoutes"));
 app.use("/api", require("./routes/spamRoutes"));
 app.use("/api/recommender", require("./routes/recommenderRoutes"));

@@ -26,13 +26,13 @@ TOPICS = {
     "creative": "Design, creative tools, photography, games, music, pixel art or video editing",
 }
 SIGNALS = [
-    ("ai", r"llms?|openai|gpt|claude|codex|ai|rag|ml|ollama|hugging face|agentic|inference"),
+    ("ai", r"llms?|openai|gpt|mistral|llama|gemini|claude|codex|ai|rag|ml|ollama|hugging face|agentic|inference"),
     ("data", r"sql|sqlite|postgres\w*|mysql|databases?|datasets?|analytics"),
-    ("hardware", r"arduino|esp32|raspberry pi|chips?|hardware|microcontrollers?|firmware"),
+    ("hardware", r"arduino|esp32|raspberry pi|lidar|drones?|sensors?|chips?|hardware|microcontrollers?|firmware"),
     ("science", r"neuro\w+|scienti\w+|research|physics|quantum|genome|telescope|astronomy"),
     ("web", r"css|next\.js|react|html|frontend|vue|javascript|wasm|webgl|webgpu"),
-    ("dev", r"terminal|cli|sdk|debug\w*|git|rust|python|kubernetes|docker|developers?|apis?|linux"),
-    ("creative", r"puzzles?|games?|music|sketch\w*|photography|pixel art|design|videos?"),
+    ("dev", r"code review|terminal|cli|sdk|debug\w*|git|rust|python|kubernetes|docker|developers?|apis?|linux"),
+    ("creative", r"gif|puzzles?|games?|music|sketch\w*|photography|pixel art|design|videos?"),
     ("productivity", r"calendar|e-?mail|notes?|todos?|planner|reminders?|productivity"),
 ]
 
@@ -43,7 +43,7 @@ def clean(value):
 
 def fetch(url):
     req = Request(url, headers={"User-Agent": "AmiRadar/1.0 (+https://www.amiverse.in/radar)"})
-    with urlopen(req, timeout=25) as res:
+    with urlopen(req, timeout=12) as res:
         return res.read(2_000_000).decode("utf8")
 
 
@@ -151,7 +151,7 @@ def classify(title, scores):
     for topic, pattern in SIGNALS:
         if re.search(r"\b(?:" + pattern + r")\b", title, re.I):
             return topic
-    return list(TOPICS)[int(np.argmax(scores))] if float(max(scores)) > .17 else "other"
+    return list(TOPICS)[int(np.argmax(scores))] if float(max(scores)) > .24 else "other"
 
 
 def sentences(source):
@@ -160,6 +160,29 @@ def sentences(source):
     candidates = re.split(r"(?<=[.!?])\s+", text)
     return [s for s in candidates if 36 <= len(s) <= 185 and
             not re.search(r"https?://|@|\b(?:subscribe|sign up|upvote|discount)\b", s, re.I)][:5]
+
+
+def maker_notes(items, get):
+    # Missing project descriptions often appear in a maker's comment. Only
+    # consider the original submitter, never a random review or external site.
+    budget = 12
+    for item in items:
+        if item["sourceText"] or not item["comments"]:
+            continue
+        if not budget:
+            break
+        budget -= 1
+        try:
+            doc = json.loads(get("https://hn.algolia.com/api/v1/items/" + item["id"]))
+            maker = doc.get("author")
+            if not maker or str(doc.get("id")) != item["id"]:
+                continue
+            notes = [child for child in doc.get("children", [])
+                     if child.get("author") == maker and child.get("text")]
+            first = min(notes, key=lambda c: c["created_at_i"], default={})
+            item["sourceText"] = doc.get("text") or first.get("text", "")
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
 
 
 def enrich(items, model):
@@ -186,6 +209,7 @@ def build(get, model, now):
     items = discover(collect(get), now)
     if len(items) < 5:
         raise ValueError("Too few valid projects. Keep the previous edition.")
+    maker_notes(items, get)
     return {"version": 1, "generated": now, "stories": enrich(items, model)}
 
 

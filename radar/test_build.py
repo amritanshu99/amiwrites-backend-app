@@ -35,3 +35,16 @@ class RadarTest(unittest.TestCase):
         self.assertEqual(classify("A better PostgreSQL driver", []), "data")
         self.assertEqual(classify("Debug Rust on Linux", []), "dev")
         self.assertEqual(sentences("<p>Join us at https://example.com/join/start/today.</p>"), [])
+
+    def test_maker_excerpt_ignores_reviews(self):
+        from build import maker_notes
+        items = [{"id": "12", "comments": 9, "sourceText": ""}]
+        feedback = {"id": 12, "author": "maker", "children": [
+            {"created_at_i": 1, "author": "other", "text": "visitor"},
+            {"created_at_i": 2, "author": "maker", "text": "owner"}]}
+        maker_notes(items, lambda _: json.dumps(feedback))
+        self.assertEqual(items[0]["sourceText"], "owner")
+
+    def test_blob_compatible_with_384_dimensional_model(self):
+        from encoder import pack, np
+        self.assertEqual(len(pack(np.ones(384))), 512)
