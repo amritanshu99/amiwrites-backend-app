@@ -2,13 +2,14 @@ name: Publish AmiRadar
 on:
   schedule:
     - cron: '30 1 * * *'
+    - cron: '17 3,7,13 * * *'
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, codex/amiradar]
     paths: ['radar/**', '.github/workflows/amiradar.yml']
 
 concurrency:
-  group: radar-feed
+  group: radar-feed-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -18,6 +19,9 @@ jobs:
   edition:
     runs-on: ubuntu-latest
     timeout-minutes: 9
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      previous: ${{ steps.plan.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,15 +30,35 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: 'pip install --only-binary=:all: -r radar/requirements.txt'
-      - run: python -m unittest discover -s radar
-      - run: python radar/build.py feed.json
-      - uses: actions/upload-artifact@v4
+      - name: Check the last published edition
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/contents/feed.json?ref=radar-data" > "$RUNNER_TEMP/feed-response.json"
+          jq -er .content "$RUNNER_TEMP/feed-response.json" | base64 -d > "$RUNNER_TEMP/previous.json"
+          echo "sha=$(jq -er .sha "$RUNNER_TEMP/feed-response.json")" >> "$GITHUB_OUTPUT"
+          build=true
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            build=$(python radar/edition.py "$RUNNER_TEMP/previous.json")
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+      - if: steps.plan.outputs.build == 'true'
+        run: 'pip install --only-binary=:all: -r radar/requirements.txt'
+      - if: steps.plan.outputs.build == 'true'
+        run: python -m unittest discover -s radar
+      - if: steps.plan.outputs.build == 'true'
+        run: python radar/build.py feed.json --previous "$RUNNER_TEMP/previous.json"
+      - if: steps.plan.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: edition
           path: feed.json
+          if-no-files-found: error
           retention-days: 1
   publish:
+    if: github.ref == 'refs/heads/main' && needs.edition.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     needs: edition
@@ -47,10 +71,12 @@ jobs:
       - name: Update only the static edition branch
         env:
           GH_TOKEN: ${{ github.token }}
+          PREVIOUS_SHA: ${{ needs.edition.outputs.previous }}
         run: |
           set -euo pipefail
-          endpoint="repos/$GITHUB_REPOSITORY/contents/feed.json"
-          sha=$(gh api "$endpoint?ref=radar-data" --jq .sha)
-          gh api "$endpoint" -X PUT -f branch=radar-data -f sha="$sha" \
-            -f message="Refresh public AmiRadar edition" \
-            -f content="$(base64 -w0 feed.json)" --silent
+          test -s feed.json
+          test -n "$PREVIOUS_SHA"
+          base64 -w0 feed.json > "$RUNNER_TEMP/edition.b64"
+          jq -n --arg sha "$PREVIOUS_SHA" --rawfile content "$RUNNER_TEMP/edition.b64" \
+            '{branch:"radar-data",sha:$sha,message:"Refresh public AmiRadar edition",content:$content}' |
+            gh api "repos/$GITHUB_REPOSITORY/contents/feed.json" -X PUT --input - --silent

@@ -12,6 +12,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from encoder import Encoder, pack, np
+from edition import MAX_ARCHIVE, WEEK
 
 SHOW = "https://news.ycombinator.com/show"
 NEW = "https://news.ycombinator.com/shownew"
@@ -27,11 +28,11 @@ TOPICS = {
     "creative": "Design, creative tools, photography, games, music, pixel art or video editing",
 }
 SIGNALS = [
-    ("ai", r"llms?|openai|gpt|mistral|llama|gemini|claude|codex|ai|rag|ml|mcp|ollama|hugging face|agentic|inference|coding agents?|machine learning|neural networks?|language models?|\d+b models?"),
+    ("ai", r"llms?|openai|gpt|mistral|llama|gemini|claude|codex|ai|rag|ml|mcp|ollama|hugging face|agentic|inference|tts|text[ -]to[ -]speech|speech[ -]to[ -]text|trained (?:a |an )?(?:[\w.]+ ){0,4}models?|coding agents?|machine learning|neural networks?|language models?|\d+b models?"),
     ("data", r"sql|sqlite|postgres\w*|mysql|databases?|datasets?|analytics|data engineering|vector (?:db|store)|bm25|duckdb|clickhouse"),
     ("hardware", r"arduino|esp32|raspberry pi|lidar|drones?|sensors?|chips?|hardware|microcontrollers?|firmware|modems?|embedded systems?"),
     ("science", r"neuro\w+|scienti\w+|research|physics|quantum|genome|telescope|astronomy|molecular|simulations?"),
-    ("dev", r"code review|system design|terminal|cli|sdk|debug\w*|git|rust|python|kubernetes|docker|developers?|apis?|linux|compilers?|devops|webhooks?|source code|utf-8|zlib|lz4"),
+    ("dev", r"code review|system design|terminal|cli|sdk|debug\w*|git|github actions|shell output|cve|rust|python|kubernetes|docker|developers?|apis?|linux|compilers?|devops|webhooks?|source code|utf-8|zlib|lz4"),
     ("creative", r"gif|puzzles?|games?|music|sketch\w*|photography|pixel art|design|videos?|piano|jazz|animation"),
     ("web", r"css|next\.js|react|html|frontend|vue|javascript|typescript|wasm|webgl|webgpu|browsers?|websites?|xpath"),
     ("productivity", r"calendar|e-?mails?|notes?|todos?|planner|reminders?|productivity|checklist|dictation"),
@@ -168,7 +169,7 @@ def discover(rows, now):
         key = project_key(url)
         stamp = int(row["created_at_i"])
         if (not title or key in unique or title_key in unique or
-                stamp > now + 300 or stamp < now - 7 * 86400):
+                stamp > now + 300 or stamp < now - WEEK):
             continue
         unique.update([key, title_key])
         out.append(dict(id=sid, title=title, url=url, published=stamp,
@@ -301,7 +302,57 @@ class EditorAgent:
         return items
 
 
-def build(get, model, now):
+def public_story(row, now):
+    """Copy only public fields from a recent, compatible snapshot."""
+    if not isinstance(row, dict):
+        return None
+    fields = ("id", "title", "url", "published", "points", "comments", "embedding", "topic", "summary")
+    if not all(key in row for key in fields):
+        return None
+    if not all(isinstance(row[k], str) for k in ("id", "title", "url", "topic", "summary", "embedding")):
+        return None
+    if (not re.fullmatch(r"[0-9]{1,12}", row["id"])
+            or not row["title"].strip() or len(row["title"]) > 155 or len(row["summary"]) > 185
+            or any(0xD800 <= ord(c) <= 0xDFFF for c in row["title"] + row["summary"])
+            or row["url"] != target(row["url"], row["id"])
+            or row["topic"] not in (*TOPICS, "other")
+            or not re.fullmatch(r"[A-Za-z0-9+/]{512}", row["embedding"])
+            or any(type(row[k]) is not int or not 0 <= row[k] <= 100_000_000 for k in ("points", "comments"))
+            or type(row["published"]) is not int or not max(1, now - WEEK) <= row["published"] <= now + 300):
+        return None
+    return {k: row[k] for k in fields}
+
+
+def recent_archive(previous, stories, now):
+    """Keep a single flat week of projects. The latest edition wins all ties."""
+    if not isinstance(previous, dict) or previous.get("version") != 1:
+        return []
+    ids, urls, titles = set(), set(), set()
+
+    def unseen(row):
+        key = project_key(row["url"])
+        title = re.sub(r"\W", "", row["title"]).lower()
+        if row["id"] in ids or key in urls or title in titles:
+            return False
+        ids.add(row["id"])
+        urls.add(key)
+        titles.add(title)
+        return True
+
+    for row in stories:
+        unseen(row)
+    archive = []
+    for name, limit in (("stories", 100), ("archive", MAX_ARCHIVE)):
+        rows = previous.get(name)
+        if isinstance(rows, list):
+            for raw in rows[:limit]:
+                row = public_story(raw, now)
+                if row and unseen(row):
+                    archive.append(row)
+    return sorted(archive, key=lambda s: s["published"], reverse=True)[:MAX_ARCHIVE]
+
+
+def build(get, model, now, previous=None):
     """Orchestrate public collection and editing with no account or write access."""
     items = ScoutAgent(get).run(now)
     if len(items) < 5:
@@ -309,14 +360,22 @@ def build(get, model, now):
     if max(item["published"] for item in items) < now - 36 * 3600:
         raise ValueError("Stale sources. Keep the previous edition.")
     stories = EditorAgent(get, model).run(items)
-    return {"version": 1, "generated": now, "stories": stories}
+    if not all(public_story(row, now) for row in stories):
+        raise ValueError("Invalid public story. Keep the previous edition.")
+    return {"version": 1, "generated": now, "stories": stories,
+            "archive": recent_archive(previous, stories, now)}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
+    parser.add_argument("--previous", type=Path, help="Public edition to carry forward for up to seven days")
     parser.add_argument("--models", type=Path, default=Path.home() / ".cache/amiradar")
     args = parser.parse_args()
-    feed = build(fetch, Encoder(args.models), int(time.time()))
-    args.output.write_text(json.dumps(feed, ensure_ascii=False, separators=(",", ":")) + "\n")
-    print("Published", len(feed["stories"]), "projects")
+    previous = json.loads(args.previous.read_text()) if args.previous else None
+    feed = build(fetch, Encoder(args.models), int(time.time()), previous)
+    data = (json.dumps(feed, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+    if len(data) > 900_000:
+        raise ValueError("Snapshot exceeds the public feed budget. Keep the previous edition.")
+    args.output.write_bytes(data)
+    print("Built", len(feed["stories"]), "current projects and", len(feed["archive"]), "from earlier editions")
